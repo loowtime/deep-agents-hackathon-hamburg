@@ -17,6 +17,9 @@ dependencies = [
 ]
 # Another provider? `uv add langchain-fireworks` (or -openrouter, -ollama, -groq, -mistralai).
 
+[dependency-groups]
+dev = ["pytest"]
+
 [tool.uv]
 package = false   # a set of scripts, not an installable package
 # The LangChain/LangGraph family at the versions the starter was tested with (2026-12-01);
