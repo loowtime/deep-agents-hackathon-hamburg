@@ -11,17 +11,17 @@ Check a finished run with verify_decisions.py. Needs DATABASE_URL (starter/.env)
 """
 from pathlib import Path
 
-from deepagents import create_deep_agent
 from langchain_core.runnables import RunnableConfig
 
 from db_tools import DB_TOOLS, TuningState
 from sandbox_setup import model_name
+from security import create_guarded_agent
 
 PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "tuner.md"
 
 
 def build(model, checkpointer=None):
-    return create_deep_agent(
+    return create_guarded_agent(
         model=model,
         tools=DB_TOOLS,
         system_prompt=PROMPT_FILE.read_text(encoding="utf-8"),

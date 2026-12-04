@@ -11,6 +11,7 @@ from langgraph.types import Command
 from pydantic import Field
 
 import security
+from db_tools import DB_TOOLS
 from pg_tools import make_pg_tools
 from security import (SQL_ARGS, SecurityMiddleware, SqlPolicy, create_guarded_agent, path_refusal, refusal,
                       sanitize, shell_refusal, sql_refusal)
@@ -368,11 +369,11 @@ def test_middleware_cleans_messages_inside_a_command():
     assert second is keep and out.update["todos"] == []
 
 
-NOT_SQL = {"query_id", "change_id"}
+NOT_SQL = {"query_id", "change_id", "limit"}
 
 
-def test_every_pg_tool_argument_is_classified():
-    for t in make_pg_tools(None):
+def test_every_tool_argument_is_classified():
+    for t in [*make_pg_tools(None), *DB_TOOLS]:
         for arg in t.args:
             assert arg in SQL_ARGS or arg in NOT_SQL, f"{t.name}({arg}) is neither checked as SQL nor listed as not SQL"
 

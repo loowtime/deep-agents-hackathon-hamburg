@@ -69,6 +69,11 @@ def setup() -> None:
         conn.execute(f"ANALYZE {ORDERS}")
 
 
+def unfence(text: str) -> str:
+    """The tool's own text: security.py wraps every result in <tool_output ...> ... </tool_output>."""
+    return text.split("\n", 1)[1].rsplit("\n", 1)[0] if text.startswith("<tool_output") else text
+
+
 def drive() -> tuple[list[dict], list[str]]:
     """Run the script, approving every interrupt. Returns the ledger and the tool messages."""
     agent = tuner.build(FakeModel(messages=iter(script())), checkpointer=InMemorySaver())
@@ -77,7 +82,7 @@ def drive() -> tuple[list[dict], list[str]]:
     while result.get("__interrupt__"):
         result = agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
     state = agent.get_state(config).values
-    return state["decisions"], [str(m.content) for m in state["messages"] if m.type == "tool"]
+    return state["decisions"], [unfence(str(m.content)) for m in state["messages"] if m.type == "tool"]
 
 
 def run() -> None:
