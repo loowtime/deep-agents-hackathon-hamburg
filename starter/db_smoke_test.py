@@ -123,7 +123,7 @@ def run() -> None:
         db_tools.db_explain.invoke({"query": f"SELECT * FROM {SCHEMA}.missing"}),
     ]
     check(all(e.startswith("ERROR:") for e in errors), f"7. failures come back as ERROR text: {errors[0]!r}")
-    check(len(db_tools.DB_TOOLS) == 6, "7. DB_TOOLS lists 6 tools")
+    check(len(db_tools.DB_TOOLS) == 7, "7. DB_TOOLS lists 7 tools")
 
     held_query = f"SELECT id FROM {HELD} WHERE k = 123"
     holder = psycopg.connect(os.environ["DATABASE_URL"])

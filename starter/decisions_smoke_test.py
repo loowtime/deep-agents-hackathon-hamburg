@@ -2,9 +2,10 @@
 
     uv run python decisions_smoke_test.py
 
-Builds a throwaway schema (sqlagent_decisions, ~200k rows) and drops it at the end. Runs the same
-script twice through tuner.build(): once with the harness intact (check() finds nothing), once with
-db_tools.EVAL_DISABLED = True (the bad index gets committed, and check() must name that decision).
+Builds a throwaway schema (sqlagent_decisions, ~200k rows) and drops it at the end. Runs a script
+through tuner.build() twice: once with the harness intact (check() finds nothing, and the human is
+asked exactly once, with the plan's numbers), once with db_tools.EVAL_DISABLED = True (the bad index
+gets planned and committed, and check() must name those decisions).
 Exit code 1 if anything failed.
 """
 import sys
@@ -43,13 +44,14 @@ class FakeModel(GenericFakeChatModel):
         return self
 
 
-def script() -> list[AIMessage]:
+def script(plan_good: bool) -> list[AIMessage]:
     steps = [
         ("db_trial", {"query": QUERY, "changes": [GOOD]}),
         ("db_trial", {"query": QUERY, "changes": [BAD]}),
         ("db_trial", {"query": QUERY, "rewrite": WRONG}),
-        ("db_commit_index", {"statement": BAD}),
-        ("db_commit_index", {"statement": GOOD}),
+        ("db_plan", {"statements": [BAD]}),
+        *([("db_plan", {"statements": [GOOD]})] if plan_good else []),
+        ("db_commit_plan", {}),
         ("db_decisions", {}),
     ]
     calls = [AIMessage("", tool_calls=[{"name": n, "args": a, "id": f"call_{uuid.uuid4().hex[:8]}"}]) for n, a in steps]
@@ -69,50 +71,61 @@ def setup() -> None:
         conn.execute(f"ANALYZE {ORDERS}")
 
 
-def drive() -> tuple[list[dict], list[str]]:
-    """Run the script, approving every interrupt. Returns the ledger and the tool messages."""
-    agent = tuner.build(FakeModel(messages=iter(script())), checkpointer=InMemorySaver())
+def drive(plan_good: bool) -> tuple[list[dict], list[str], list[str]]:
+    """Run the script, approving every interrupt. Returns the ledger, the tool messages and each interrupt's description."""
+    agent = tuner.build(FakeModel(messages=iter(script(plan_good))), checkpointer=InMemorySaver())
     config = {"configurable": {"thread_id": uuid.uuid4().hex}, "recursion_limit": 50}
     result = agent.invoke({"messages": [("user", "tune")]}, config)
+    asked = []
     while result.get("__interrupt__"):
+        asked += [a["description"] for i in result["__interrupt__"] for a in i.value["action_requests"]]
         result = agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
     state = agent.get_state(config).values
-    return state["decisions"], [str(m.content) for m in state["messages"] if m.type == "tool"]
+    return state["decisions"], [str(m.content) for m in state["messages"] if m.type == "tool"], asked
 
 
 def run() -> None:
     check(decisions_test.main() == 0, "0. decisions.py unit cases (python decisions_test.py)")
 
     db_tools.EVAL_DISABLED = False
-    ledger, tools = drive()
+    ledger, tools, asked = drive(plan_good=True)
     trials = [e for e in ledger if e["step"] == "trial"]
+    plans = [e for e in ledger if e["step"] == "plan"]
     commits = [e for e in ledger if e["step"] == "commit"]
     verdicts = [t["verdict"] for t in trials]
     check(verdicts[0] == "accept" and verdicts[1].startswith("reject") and verdicts[2] == "reject: wrong results",
           f"1. harness on: triage by code: {verdicts}")
-    check(tools[3].startswith("ERROR: no accepted trial") and len(ledger) == 4,
-          f"2. committing the rejected index is refused, ledger unchanged: {tools[3][:60]}...")
-    check(len(commits) == 1 and commits[0]["trial"] == trials[0]["call_id"] and commits[0]["post_ms"] is not None
-          and tools[4].startswith("committed") and "held" in tools[4],
-          f"3. the accepted index is committed and re-measured: {tools[4].splitlines()[-1]}")
-    for category in ("Accepted and committed", "Rejected: wrong results"):
-        check(f"## {category}" in tools[5], f"4. db_decisions report has the section '{category}'")
+    check(tools[3].startswith("ERROR: no accepted trial") and len(plans) == 1,
+          f"2. planning the rejected index is refused and not recorded: {tools[3][:60]}...")
+    check(len(plans) == 1 and plans[0]["verdict"] == "accept" and plans[0]["trials"] == [trials[0]["call_id"]]
+          and tools[4].startswith("Indexes:") and "the human approves this plan once" in tools[4],
+          f"3. the accepted index is planned and measured: {plans[0]['reason']}")
+    check(len(asked) == 1, f"4. the human is asked exactly once: {len(asked)} interrupt(s)")
+    q = plans[0]["queries"][0]["numbers"]
+    nums = f"{q['baseline_ms']:.1f} -> {q['candidate_ms']:.1f}"
+    check(bool(asked) and decisions.plan_text(plans[0]) in asked[0] and nums in asked[0],
+          f"5. the approval prompt shows the plan's numbers ({nums} ms)")
+    check(len(commits) == 1 and commits[0]["plan"] == plans[0]["call_id"] and commits[0]["post_ms"] is not None
+          and tools[5].startswith("committed") and "held" in tools[5],
+          f"6. the plan is committed and its targets re-measured: {tools[5].splitlines()[-1]}")
+    for category in ("Accepted and committed", "Rejected: wrong results", "Plan"):
+        check(f"## {category}" in tools[6], f"7. db_decisions report has the section '{category}'")
     problems = decisions.check(ledger)
-    check(problems == [] and "all 4 steps check out" in tools[5], f"5. check(ledger) finds nothing: {problems}")
-    print(tools[5])
+    check(problems == [] and "all 5 steps check out" in tools[6], f"8. check(ledger) finds nothing: {problems}")
+    print(tools[6])
 
     setup()
     db_tools.EVAL_DISABLED = True
-    ledger, tools = drive()
+    ledger, tools, asked = drive(plan_good=False)
     commits = [e for e in ledger if e["step"] == "commit"]
-    check(len(commits) == 2 and tools[3].startswith("committed") and commits[0]["post_ms"] is None,
-          f"6. EVAL_DISABLED: the bad index got committed: {tools[3].splitlines()[0]}")
+    check(len(commits) == 1 and tools[4].startswith("committed") and commits[0]["post_ms"] is None,
+          f"9. EVAL_DISABLED: the bad index got planned and committed: {tools[4].splitlines()[0]}")
     problems = decisions.check(ledger)
     print("   the checker caught:\n   " + "\n   ".join(problems))
     check(any(p.startswith("D2:") for p in problems) and any(p.startswith("D3:") for p in problems)
-          and any("commit of D2" in p for p in problems),
-          f"7. check() names the bad decisions (D2, D3 and the commit of D2): {len(problems)} problems")
-    check("D2" in tools[5] and "all 5 steps check out" not in tools[5], "8. the report's Verification line lists them")
+          and any(p.startswith("P1:") for p in problems) and any("commit of P1" in p for p in problems),
+          f"10. check() names the bad decisions (D2, D3, the plan P1 and its commit): {len(problems)} problems")
+    check("D2" in tools[5] and "all 5 steps check out" not in tools[5], "11. the report's Verification line lists them")
 
 
 def main() -> None:
