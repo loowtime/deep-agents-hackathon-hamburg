@@ -27,13 +27,14 @@ Have the server running before anyone stops at the table. One live message is en
 
 6. Say this, then paste the message below into the thread.
 
-   The model proposes one change. The code measures it with `EXPLAIN ANALYZE` and decides. A commit waits for a person, and the same query is measured again.
+   The human approves the run once, at `db_begin`, before any trial. The model proposes one change. The code measures it with `EXPLAIN ANALYZE` and decides. An accepted plan is committed without asking again, and the same query is measured again.
 
    ```text
-   Use the commerce schema on this database. Call db_schema, then db_slow_queries.
+   Use the commerce schema on this database. Call db_begin first.
+   Call db_schema, then db_slow_queries.
    Pick one SELECT, replace any $1 placeholders with real values from db_sample, and propose one index.
    Call db_trial. Pass the other workload SELECTs, with concrete values, as others.
-   If the verdict is accept, call db_commit_index. If it is not, do not commit. Say the verdict in one line.
+   If the verdict is accept, call db_plan with that index, then db_commit_plan. If it is not, do not commit. Say the verdict in one line.
    Then call db_decisions and stop.
    ```
 
@@ -41,12 +42,14 @@ Have the server running before anyone stops at the table. One live message is en
 
    | Tool | What to say |
    |---|---|
+   | `db_begin` | Studio pauses here. Approve once to let the run trial and commit one accepted plan. Reject to stop. |
    | `db_schema` | These are the `commerce` tables. `orders` is about 100,000 rows. |
    | `db_slow_queries` | This is `pg_stat_statements`. The recorded expensive SELECT is `q11_lifecycle_funnel_30d`, about 373 ms mean. |
-   | `db_trial` | Read the first line only. `accept` means at least 10% faster, the same rows, and measured ranges that do not overlap. Any other line is a reject. Only `accept` can be committed. |
+   | `db_trial` | Read the first line only. `accept` means at least 10% faster, the same rows, measured ranges that do not overlap, and no other query slowed. Any other line is a reject. Only `accept` can be planned. |
+   | `db_commit_plan` | This does not pause. It prints `committed` and whether the speedup held. |
 
-8. If the agent calls `db_commit_index`, Studio pauses before the tool runs. That pause is `interrupt_on` in `starter/tuner.py`. Approve only when the trial line said `accept`. Reject the pause otherwise. After an approval, the tool prints `committed` and whether the speedup held.
-9. Open the Trace panel on that run. Show one `db_trial` and, if it committed, the `db_commit_index` after it. The numbers on screen are the tool output.
+8. If the agent calls `db_begin`, Studio pauses before the tool runs. That pause is `interrupt_on` in `starter/tuner.py`. Approve to grant the run. Reject to stop it. `db_commit_plan` does not pause again. After it runs, the tool prints `committed` and whether the speedup held.
+9. Open the Trace panel on that run. Show `db_begin`, one `db_trial` and, if it committed, the `db_commit_plan` after it. The numbers on screen are the tool output.
 10. When `db_decisions` returns, read the Verification line. `all N steps check out` means the ledger matches the measurements. To run that check outside the chat, copy the thread id and, from `starter/`, run:
 
     ```bash
