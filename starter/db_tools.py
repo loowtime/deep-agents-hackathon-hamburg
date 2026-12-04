@@ -152,6 +152,8 @@ def db_trial(query: str, runtime: ToolRuntime, changes: list[str] = [], rewrite:
     k = decisions.kind(changes, rewrite)
     if k is None:
         return invalid("nothing to try: give changes or a rewrite")
+    if len(changes) > 4 or len(others or []) > 8:
+        return invalid("too many statements in one trial: at most 4 changes and 8 others")
     event["kind"] = k.value
     try:
         event["changes"] = [_canonical(c) for c in changes]

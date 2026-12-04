@@ -134,12 +134,18 @@ def _text(sql: str) -> str:
 # ---- connection -----------------------------------------------------------------------------
 
 @contextmanager
-def connect() -> Iterator[psycopg.Connection]:
-    """A fresh connection per call. No pool: Neon's pooler is PgBouncer, and nothing is shared."""
+def connect(readonly: bool = False) -> Iterator[psycopg.Connection]:
+    """A fresh connection per call. No pool: Neon's pooler is PgBouncer, and nothing is shared.
+
+    readonly=True sets the session read-only at the server: side effects via SELECT
+    (setval, lo_import, pg_advisory_*, ...) fail there, whatever the parser allowlist misses.
+    """
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise RuntimeError("DATABASE_URL is not set: put your Neon connection string in starter/.env")
     with psycopg.connect(url, prepare_threshold=None, application_name="sql-agent") as conn:
+        if readonly:
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
         yield conn
 
 
@@ -242,7 +248,7 @@ def _sandbox(conn: psycopg.Connection) -> None:
 def explain(query: str, runs: int = 5) -> Measurement:
     """Measure one SELECT. Always rolls back."""
     _guard(query, "query")
-    with connect() as conn:
+    with connect(readonly=True) as conn:
         try:
             _sandbox(conn)
             return _measure(conn, query, runs)
@@ -253,7 +259,7 @@ def explain(query: str, runs: int = 5) -> Measurement:
 def sample(query: str, limit: int = 20) -> tuple[list[str], list[tuple]]:
     """Column names and the first `limit` rows of one SELECT. Always rolls back."""
     _guard(query, "query")
-    with connect() as conn:
+    with connect(readonly=True) as conn:
         try:
             _sandbox(conn)
             cur = conn.execute(f"SELECT * FROM (\n{_text(query)}\n) t LIMIT {int(limit)}")

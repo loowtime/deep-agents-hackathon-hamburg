@@ -26,6 +26,23 @@ from graph import system_prompt                               # same prompt as i
 HERE = Path(__file__).resolve().parent
 
 
+def _resume_interrupts(agent, config: dict) -> None:
+    """The approval gate: whenever the graph pauses, ask the human and resume it."""
+    from langgraph.types import Command
+    while True:
+        state = agent.get_state(config)
+        if not getattr(state, "interrupts", None):
+            return
+        for request in state.interrupts[0].value.get("action_requests", []):
+            print(f"\n  PAUSED before {request['name']}:")
+            for k, v in (request.get("args") or {}).items():
+                print(f"     {k} = {str(v)[:400]}")
+            if input("  approve? [y/N] ").strip().lower() not in ("y", "yes"):
+                agent.invoke(Command(resume={"decisions": [{"type": "reject"}]}), config)
+                return
+            agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
+
+
 def run_turn(agent, text: str, config: dict) -> None:
     """Send one message and print tool calls and the final answer as they stream in."""
     for step in agent.stream({"messages": [{"role": "user", "content": text}]}, config,
@@ -36,6 +53,7 @@ def run_turn(agent, text: str, config: dict) -> None:
                     print(f"  -> {call['name']}({str(call['args'])[:120]})")
                 if msg.type == "ai" and not getattr(msg, "tool_calls", None):
                     print("\n--- agent ---\n" + msg.text + "\n-------------")
+    _resume_interrupts(agent, config)
 
 
 def main() -> None:
