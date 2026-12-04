@@ -14,13 +14,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from deepagents import create_deep_agent                     # the agent harness
 from deepagents.backends.langsmith import LangSmithSandbox    # sandbox = file system + shell
 from langgraph.checkpoint.memory import InMemorySaver         # remembers the conversation
 
 from sandbox_setup import (INPUTS, LOCAL_OUTPUTS, download_outputs, ensure_setup, get_or_create_sandbox,
                            load_env, model_name, trace_location)
 from graph import system_prompt                               # same prompt as in Studio
+from security import create_guarded_agent                    # create_deep_agent + the security middleware
 
 HERE = Path(__file__).resolve().parent
 
@@ -60,8 +60,8 @@ def main() -> None:
     backend = LangSmithSandbox(sandbox=get_or_create_sandbox())
     ensure_setup(backend)
     thread_id = str(uuid.uuid4())
-    agent = create_deep_agent(model=model_name(), system_prompt=system_prompt(thread_id),
-                              backend=backend, checkpointer=InMemorySaver())
+    agent = create_guarded_agent(model=model_name(), system_prompt=system_prompt(thread_id),
+                                 backend=backend, checkpointer=InMemorySaver())
     local_dir = LOCAL_OUTPUTS / f"{datetime.now():%H%M%S}-{label}"
     print(f"Sandbox {backend.id}, thread {thread_id}. Type `exit` to stop.")
     print(f"Traces: {trace_location()}, runs named {team}:{label}:turn<n>.")
