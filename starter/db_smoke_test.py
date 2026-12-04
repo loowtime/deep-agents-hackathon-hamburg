@@ -117,7 +117,7 @@ def run() -> None:
         "db_explain": db_tools.db_explain.invoke({"query": QUERY}),
     }
     check(all(isinstance(v, str) and v and not v.startswith("ERROR") for v in out.values()),
-          "7. each read tool returns text (db_trial and db_commit_index need agent state: decisions_smoke_test.py)")
+          "7. each read tool returns text (db_trial, db_plan and db_commit_plan need agent state: decisions_smoke_test.py)")
     errors = [
         db_tools.db_explain.invoke({"query": "SELEC nonsense"}),
         db_tools.db_explain.invoke({"query": f"SELECT * FROM {SCHEMA}.missing"}),
