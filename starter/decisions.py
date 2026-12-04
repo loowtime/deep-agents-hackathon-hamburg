@@ -17,11 +17,16 @@ Written by db_tools.py (during a run), read by verify_decisions.py (after it).
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Callable, Literal, TypedDict
+from typing import Callable, Literal, NotRequired, TypedDict
 
 MIN_SPEEDUP = 1.10   # accept only a candidate at least 10% faster (docs/team/PLAN.md)
 MAX_SLOWDOWN = 1.10  # under the plan, a guard query may get at most 10% slower
 MAX_TRIALS = 10      # db_trial refuses after this many trials (invalid ones included)
+
+
+def ms(x: float) -> str:
+    """Milliseconds with enough digits: an index lookup takes 0.006 ms, which .1f shows as 0.0."""
+    return f"{x:.3f}" if x < 10 else f"{x:.1f}"
 
 
 class Kind(StrEnum):
@@ -33,11 +38,22 @@ class Kind(StrEnum):
 class Verdict(StrEnum):
     ACCEPT = "accept"
     WRONG_RESULTS = "reject: wrong results"
+    EMPTY = "inconclusive: empty result"
     SLOWER = "reject: slower"
     BELOW_THRESHOLD = "reject: below threshold"
+    REGRESSION = "reject: regression"
     NOISY = "inconclusive: noisy"
     INVALID = "reject: invalid"
-    REGRESSION = "reject: regression"   # a guard query got slower than MAX_SLOWDOWN under the plan
+
+
+class OtherNumbers(TypedDict):
+    query: str
+    before_ms: float
+    before_min_ms: float
+    before_max_ms: float
+    after_ms: float
+    after_min_ms: float
+    after_max_ms: float
 
 
 class Numbers(TypedDict):
@@ -48,6 +64,8 @@ class Numbers(TypedDict):
     candidate_min_ms: float
     candidate_max_ms: float
     same_results: bool | None
+    result_rows: NotRequired[int | None]   # rows the query returned in the same_results check
+    regressions: NotRequired[list[OtherNumbers]]   # missing on old ledger entries
 
 
 class Trial(TypedDict):
@@ -111,10 +129,16 @@ def speedup(n: Numbers) -> float:
     return n["baseline_ms"] / max(n["candidate_ms"], 1e-6)
 
 
+def regressed(r: OtherNumbers) -> bool:
+    return r["after_ms"] >= r["before_ms"] * MIN_SPEEDUP and r["after_min_ms"] > r["before_max_ms"]
+
+
 RULES: tuple[tuple[Verdict, Callable[[Numbers], bool]], ...] = (
     (Verdict.WRONG_RESULTS, lambda n: n["same_results"] is False),
+    (Verdict.EMPTY, lambda n: n["same_results"] is True and n.get("result_rows") == 0),
     (Verdict.SLOWER, lambda n: speedup(n) < 1.0),
     (Verdict.BELOW_THRESHOLD, lambda n: speedup(n) < MIN_SPEEDUP),
+    (Verdict.REGRESSION, lambda n: any(regressed(r) for r in n.get("regressions", []))),
     (Verdict.NOISY, lambda n: n["candidate_max_ms"] >= n["baseline_min_ms"]),
     (Verdict.ACCEPT, lambda n: True),
 )
@@ -129,18 +153,27 @@ def guard(n: Numbers) -> Verdict:
 
 
 def reason(verdict: Verdict, n: Numbers) -> str:
-    nums = f"{speedup(n):.2f}x {'faster' if speedup(n) >= 1 else 'as fast'} ({n['baseline_ms']:.1f} -> {n['candidate_ms']:.1f} ms)"
+    nums = f"{speedup(n):.2f}x {'faster' if speedup(n) >= 1 else 'as fast'} ({ms(n['baseline_ms'])} -> {ms(n['candidate_ms'])} ms)"
     if verdict == Verdict.WRONG_RESULTS:
         return f"the candidate returns different rows; {nums}"
+    if verdict == Verdict.EMPTY:
+        return f"both queries returned 0 rows, so same_results proves nothing: use values that return rows; {nums}"
     if verdict == Verdict.SLOWER:
         return f"slower: {nums}"
-    if verdict == Verdict.REGRESSION:
-        return f"slower under the plan: {n['baseline_ms']:.1f} -> {n['candidate_ms']:.1f} ms, over the {MAX_SLOWDOWN:.2f}x allowed"
     if verdict == Verdict.BELOW_THRESHOLD:
         return f"{nums}, below the {MIN_SPEEDUP:.2f}x needed"
+    if verdict == Verdict.REGRESSION:
+        slowed = [r for r in n.get("regressions", []) if regressed(r)]
+        if slowed:
+            parts = []
+            for r in slowed:
+                sql = " ".join(r["query"].split())
+                parts.append(f"{sql if len(sql) <= 48 else sql[:45] + '...'} {ms(r['before_ms'])} -> {ms(r['after_ms'])} ms")
+            return f"{'; '.join(parts)}; {nums}"
+        return f"slower under the plan: {ms(n['baseline_ms'])} -> {ms(n['candidate_ms'])} ms, over the {MAX_SLOWDOWN:.2f}x allowed"
     if verdict == Verdict.NOISY:
-        return (f"{nums}, but the ranges overlap (candidate max {n['candidate_max_ms']:.1f} ms "
-                f">= baseline min {n['baseline_min_ms']:.1f} ms)")
+        return (f"{nums}, but the ranges overlap (candidate max {ms(n['candidate_max_ms'])} ms "
+                f">= baseline min {ms(n['baseline_min_ms'])} ms)")
     return f"{nums}, ranges do not overlap"
 
 
@@ -284,8 +317,10 @@ def check(ledger: list[dict]) -> list[str]:
 COMMITTED, NOT_COMMITTED = "Accepted and committed", "Accepted, not committed"
 CATEGORY = {   # verdict -> report section; an accepted trial splits on whether its index was committed
     Verdict.WRONG_RESULTS: "Rejected: wrong results",
+    Verdict.EMPTY: "Inconclusive: empty result",
     Verdict.SLOWER: "Rejected: slower",
     Verdict.BELOW_THRESHOLD: "Rejected: below threshold",
+    Verdict.REGRESSION: "Rejected: regression",
     Verdict.NOISY: "Inconclusive",
     Verdict.INVALID: "Invalid",
 }
@@ -307,7 +342,7 @@ def report(ledger: list[dict]) -> str:
         label = labels[t["call_id"]]
         n = t["numbers"]
         change = _short("; ".join(t["changes"]) or t["rewrite"] or "-")
-        nums = f"{n['baseline_ms']:.1f} -> {n['candidate_ms']:.1f}" if n else "-"
+        nums = f"{ms(n['baseline_ms'])} -> {ms(n['candidate_ms'])}" if n else "-"
         fast = f"{speedup(n):.2f}x" if n else "-"
         why = t["reason"] + ("; committed in the plan" if t["call_id"] in committed else "")
         rows.setdefault(_category(t, t["call_id"] in committed), []).append(
