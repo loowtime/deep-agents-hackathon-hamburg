@@ -1,0 +1,5 @@
+# A Proposal is accepted only when the pile and the Claim both pass
+
+A Trial measures a Proposal cumulatively, on the Migration so far, and alone, as a Claim verdict against the Pristine snapshot. The Proposal is accepted only when both pass. The cumulative half checks the pile Re-measurement will replay: hashes match, a Plan fingerprint changed, Workload cost fell by more than the Noise band. The Claim verdict is the isolation check from ADR 0008. The Necessity pass still runs before Submission.
+
+We rejected cumulative-only acceptance. A Query rewrite that is faster only after a new index survives the Necessity pass and comes back from Re-measurement as a False claim. The Scoreboard would then show a False claim the harness had accepted. We rejected isolation-only acceptance. Three indexes can each be a Held claim and together make the Migration slower, and only the cumulative measurement sees that pile. Stacked changes that are useless alone are out. Our Traps and Genuine wins stand alone, so the demo does not need them.

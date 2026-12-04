@@ -1,0 +1,3 @@
+# The model proposes; the harness measures and writes the deliverable
+
+In the Tuning harness, the model can only make Proposals. The harness runs each Proposal as a Trial and returns a Verdict. It then builds the Migration and the Claims from the accepted Trials. The model never writes a number into the deliverable. We rejected a prompt rule ("measure before you claim") and an optional measurement tool that the model calls before writing its own claims, because both leave the care up to the model, and a careless model is exactly how the Stock agent fails. The point of the harness is that this care is built into its structure.

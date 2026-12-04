@@ -1,0 +1,3 @@
+# The Tuning harness knows nothing about the Traps
+
+No prompt, skill, tool or check in the Tuning harness may name or target a specific Trap. That rules out hints such as "beware NOT IN with NULLs" or "avoid low-selectivity indexes". Trials check only generic properties: identical results, lower Workload cost, and a difference that survives repeated runs. Hints would raise our score, but they amount to hard-coding the answers, which the hackathon rules forbid (the equivalent of handing the agent `expected/`). They would also destroy the claim we want to demonstrate: generic checks catch specific failures that nobody knew about in advance.
