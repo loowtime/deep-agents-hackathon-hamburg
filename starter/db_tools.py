@@ -154,6 +154,8 @@ def db_trial(query: str, runtime: ToolRuntime, changes: list[str] = [], rewrite:
         return invalid("nothing to try: give changes or a rewrite")
     if len(changes) > 4 or len(others or []) > 8:
         return invalid("too many statements in one trial: at most 4 changes and 8 others")
+    if (2 + 2 * len(others or [])) * 5 > 120:   # measurement budget: 5 runs per measurement, worst case
+        return invalid("trial workload too large: the estimated measurement budget exceeds 120 runs")
     event["kind"] = k.value
     try:
         event["changes"] = [_canonical(c) for c in changes]

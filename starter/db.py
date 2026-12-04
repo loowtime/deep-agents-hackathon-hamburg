@@ -145,7 +145,7 @@ def connect(readonly: bool = False) -> Iterator[psycopg.Connection]:
         raise RuntimeError("DATABASE_URL is not set: put your Neon connection string in starter/.env")
     with psycopg.connect(url, prepare_threshold=None, application_name="sql-agent") as conn:
         if readonly:
-            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            conn.read_only = True   # psycopg3 session attribute, applied at BEGIN time
         yield conn
 
 
@@ -259,6 +259,7 @@ def explain(query: str, runs: int = 5) -> Measurement:
 def sample(query: str, limit: int = 20) -> tuple[list[str], list[tuple]]:
     """Column names and the first `limit` rows of one SELECT. Always rolls back."""
     _guard(query, "query")
+    limit = min(int(limit), 1000)   # server-side cap: no unbounded fetch
     with connect(readonly=True) as conn:
         try:
             _sandbox(conn)

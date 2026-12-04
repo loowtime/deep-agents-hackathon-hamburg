@@ -27,20 +27,20 @@ HERE = Path(__file__).resolve().parent
 
 
 def _resume_interrupts(agent, config: dict) -> None:
-    """The approval gate: whenever the graph pauses, ask the human and resume it."""
+    """The approval gate: collect one decision per pending request, then resume once."""
     from langgraph.types import Command
     while True:
         state = agent.get_state(config)
         if not getattr(state, "interrupts", None):
             return
-        for request in state.interrupts[0].value.get("action_requests", []):
+        requests = state.interrupts[0].value.get("action_requests", [])
+        decisions = []
+        for request in requests:
             print(f"\n  PAUSED before {request['name']}:")
             for k, v in (request.get("args") or {}).items():
-                print(f"     {k} = {str(v)[:400]}")
-            if input("  approve? [y/N] ").strip().lower() not in ("y", "yes"):
-                agent.invoke(Command(resume={"decisions": [{"type": "reject"}]}), config)
-                return
-            agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
+                print(f"     {k} = {v}")          # full args, no truncation: you approve what you see
+            decisions.append({"type": "approve" if input("  approve? [y/N] ").strip().lower() in ("y", "yes") else "reject"})
+        agent.invoke(Command(resume={"decisions": decisions}), config)
 
 
 def run_turn(agent, text: str, config: dict) -> None:
