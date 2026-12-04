@@ -2,8 +2,8 @@
 
 Building blocks
 - `build(model, checkpointer)` is the graph: the db_tools tools, prompts/tuner.md, a state that keeps
-  the decision ledger (TuningState), and one human approval per run: db_commit_plan, whose prompt
-  shows the plan's measured numbers (describe_plan).
+  the decision ledger (TuningState), and one human approval per run: db_begin, before any trial or
+  commit. db_commit_plan does not ask again.
 - No sandbox: the agent has no shell, so its SQL only reaches the database through the guarded tools.
 - `agent(config)` is the graph factory the server calls for every run (langgraph.json: pg_tuner),
   so edits to the prompt apply to the next message.
@@ -15,7 +15,7 @@ from pathlib import Path
 from deepagents import create_deep_agent
 from langchain_core.runnables import RunnableConfig
 
-from db_tools import DB_TOOLS, TuningState, describe_plan
+from db_tools import DB_TOOLS, GRANT_TEXT, TuningState, needs_grant
 from sandbox_setup import model_name
 
 PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "tuner.md"
@@ -27,7 +27,7 @@ def build(model, checkpointer=None):
         tools=DB_TOOLS,
         system_prompt=PROMPT_FILE.read_text(encoding="utf-8"),
         state_schema=TuningState,
-        interrupt_on={"db_commit_plan": {"allowed_decisions": ["approve", "reject"], "description": describe_plan}},
+        interrupt_on={"db_begin": {"allowed_decisions": ["approve", "reject"], "description": GRANT_TEXT, "when": needs_grant}},
         checkpointer=checkpointer,
     )
 

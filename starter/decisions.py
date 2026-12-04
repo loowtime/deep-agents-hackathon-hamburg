@@ -3,9 +3,10 @@
 Building blocks (pure, stdlib only: no database, no LangChain)
 - Triage: `RULES` maps raw trial numbers to a `Verdict`, first match wins. `triage(numbers)` walks it.
   Code decides, never the model. `reason(verdict, numbers)` is the one-line explanation.
-- Ledger: `Trial`, `Plan` and `Commit` are plain dicts, so they live in graph state and in the LangSmith
-  trace. They store raw numbers only. D1, D2, ... are the trials' positions in the ledger, P1, P2, ... the
-  plans', and "held" is computed.
+- Ledger: `Grant`, `Trial`, `Plan` and `Commit` are plain dicts, so they live in graph state and in
+  the LangSmith trace. Trials and plans store raw numbers only. The human approves the run once, up
+  front (`Grant`). D1, D2, ... are the trials' positions in the ledger, P1, P2, ... the plans', and
+  "held" is computed.
 - Plan: all accepted indexes measured together, on every query the run trialed. `scope`, `judge_plan` and
   `plan_text` are shared by the tools, the approval prompt, `check` and `report`; the human approves once.
 - Check: `check(ledger)` recomputes every verdict from the raw numbers and returns the problems found.
@@ -78,12 +79,22 @@ class Plan(TypedDict):
     reason: str
 
 
+class Grant(TypedDict):
+    step: Literal["grant"]
+    call_id: str               # the one approval for this run, given before any trial or commit
+
+
 class Commit(TypedDict):
     step: Literal["commit"]
     call_id: str
-    plan: str                  # call_id of the Plan the human approved
+    plan: str                  # call_id of the Plan committed under the run's grant
     statements: list[str]
     post_ms: dict[str, float] | None   # target query -> median ms after the commit; None = not measured
+
+
+def granted(ledger: list[dict]) -> bool:
+    """The human has approved this run once."""
+    return any(e["step"] == "grant" for e in ledger)
 
 
 def kind(changes: list[str], rewrite: str | None) -> Kind | None:
@@ -203,9 +214,13 @@ def check(ledger: list[dict]) -> list[str]:
     problems: list[str] = []
     seen: dict[str, dict] = {}
     plans: dict[str, dict] = {}
-    n_trials = n_commits = 0
+    n_trials = n_commits = n_grants = 0
     for e in ledger:
-        if e["step"] == "trial":
+        if e["step"] == "grant":
+            n_grants += 1
+            if n_grants > 1:
+                problems.append(f"grant {e['call_id']}: the human approves once per run, but this is grant {n_grants}")
+        elif e["step"] == "trial":
             label = labels[e["call_id"]]
             n = e["numbers"]
             n_trials += 1
@@ -243,6 +258,8 @@ def check(ledger: list[dict]) -> list[str]:
             plans[e["call_id"]] = e
         elif e["step"] == "commit":
             n_commits += 1
+            if n_grants == 0:
+                problems.append(f"commit {e['call_id']}: the human has not approved this run")
             p = plans.get(e["plan"])
             if p is None:
                 problems.append(f"commit {e['call_id']}: rests on a plan that is not earlier in the ledger ({e['plan']})")
@@ -254,7 +271,7 @@ def check(ledger: list[dict]) -> list[str]:
             if e["statements"] != p["statements"]:
                 problems.append(f"commit of {label}: committed statements differ from the plan's")
             if n_commits > 1:
-                problems.append(f"commit of {label}: the human approves once per run, but this is commit {n_commits}")
+                problems.append(f"commit of {label}: one commit per run, but this is commit {n_commits}")
             if e["post_ms"] is None:
                 problems.append(f"commit of {label}: not verified after the commit")
             else:
@@ -295,7 +312,7 @@ def report(ledger: list[dict]) -> str:
         why = t["reason"] + ("; committed in the plan" if t["call_id"] in committed else "")
         rows.setdefault(_category(t, t["call_id"] in committed), []).append(
             f"| {label} | {t['kind'] or '-'} | {change} | {nums} | {fast} | {_short(why, 140)} |")
-    out = ["# Decisions"]
+    out = ["# Decisions", "", "Run approval: " + ("approved once" if granted(ledger) else "not approved")]
     for section in SECTIONS:
         if section in rows:
             out += ["", f"## {section}", "",

@@ -1,14 +1,14 @@
 """LangChain tools that give the agent its database: a thin text layer over db.py.
 
 Building blocks
-- Seven `@tool` functions: read the schema, read the workload, measure a query, try a change in a
-  sandbox that always rolls back, plan the accepted indexes, commit the plan, and list the decisions
-  so far. Their docstrings are the agent's instructions.
-- Every trial, plan and commit is recorded in the agent's own state (`TuningState.decisions`, see
-  decisions.py). Code triages each trial into a verdict. db_plan only plans indexes that an `accept`
-  trial covers and measures them all together on every trialed query; db_commit_plan commits that
-  plan, then re-measures. Only db_commit_plan needs the human, once per run: `describe_plan` is the
-  approval prompt, the plan's numbers.
+- Eight `@tool` functions: approve the run, read the schema, read the workload, measure a query,
+  try a change in a sandbox that always rolls back, plan the accepted indexes, commit the plan, and
+  list the decisions so far. Their docstrings are the agent's instructions.
+- Every grant, trial, plan and commit is recorded in the agent's own state (`TuningState.decisions`,
+  see decisions.py). The human approves the run once, up front, through `db_begin`. Code triages each
+  trial into a verdict. db_plan only plans indexes that an `accept` trial covers and measures them
+  all together on every trialed query; db_commit_plan commits that plan, then re-measures. It does
+  not ask again.
 - `EVAL_DISABLED=1` is the deliberately broken harness: every measured trial and plan is accepted
   without triage and nothing is re-measured after a commit. verify_decisions.py catches it.
 - Each tool returns compact text. A rejected or failed statement comes back as `ERROR: <message>`
@@ -40,6 +40,16 @@ import decisions
 from decisions import Verdict
 
 EVAL_DISABLED = os.environ.get("EVAL_DISABLED") == "1"
+
+GRANT_TEXT = (
+    "Approve this tuning run once. The agent will trial indexes, which roll back, "
+    "and may commit one accepted plan. You will not be asked again."
+)
+
+
+def needs_grant(request) -> bool:
+    """Interrupt db_begin only while this run has no grant. Stable across resume: the grant is recorded after approval."""
+    return not decisions.granted(request.state.get("decisions", []))
 
 
 class TuningState(DeepAgentState):
@@ -81,6 +91,20 @@ def _measurement(m: db.Measurement) -> str:
         f"median {m.median_ms:.1f} ms (min {m.min_ms:.1f}, max {m.max_ms:.1f}, {m.runs} runs), "
         f"cost {m.total_cost:.1f}, buffers hit {m.shared_hit} read {m.shared_read}\n{m.plan}"
     )
+
+
+@tool
+def db_begin(runtime: ToolRuntime) -> Command | str:
+    """Ask the human to approve this tuning run. Call this once, before anything else.
+
+    The human approves or rejects the whole run. After approval, trials and the one commit proceed
+    without another ask. If the run is already approved, do not call this again.
+    """
+    if decisions.granted(runtime.state.get("decisions", [])):
+        return "ERROR: the human approves once per run, and this run is already approved."
+    grant: decisions.Grant = {"step": "grant", "call_id": runtime.tool_call_id}
+    return _record(runtime, grant,
+                   "approved: this run may trial and commit one accepted plan. You will not be asked again.")
 
 
 @tool
@@ -202,7 +226,7 @@ def db_plan(statements: list[str], runtime: ToolRuntime) -> Command | str:
     plan: decisions.Plan = {"step": "plan", "call_id": runtime.tool_call_id, "statements": canonical,
                             "trials": [t["call_id"] for t in covering], "queries": queries,
                             "verdict": verdict.value, "reason": why}
-    next_step = ("call db_commit_plan: the human approves this plan once" if verdict == Verdict.ACCEPT else
+    next_step = ("call db_commit_plan: the human already approved this run" if verdict == Verdict.ACCEPT else
                  "only an accepted plan can be committed: drop the index that causes it and call db_plan again")
     return _record(runtime, plan, f"{decisions.plan_text(plan)}\n\n{next_step}")
 
@@ -212,11 +236,12 @@ def db_plan(statements: list[str], runtime: ToolRuntime) -> Command | str:
 def db_commit_plan(runtime: ToolRuntime) -> Command | str:
     """Commit the latest accepted plan: apply all its indexes to the real database. Permanent.
 
-    Takes no arguments. A human sees the plan's measured numbers and approves or rejects the whole
-    plan, once per run. Afterwards the harness re-measures each target query and reports whether
-    its speedup held.
+    Takes no arguments. The human already approved this run through db_begin, so this does not ask
+    again. The harness re-measures each target query and reports whether its speedup held.
     """
     ledger = runtime.state.get("decisions", [])
+    if not decisions.granted(ledger):
+        return "ERROR: the human has not approved this run. Call db_begin first."
     plan = decisions.latest_plan(ledger)
     if plan is None or plan["verdict"] != Verdict.ACCEPT:
         return "ERROR: no accepted plan. Call db_plan with the accepted indexes first."
@@ -237,14 +262,6 @@ def db_commit_plan(runtime: ToolRuntime) -> Command | str:
     return _record(runtime, commit, "\n".join([head, *lines]))
 
 
-def describe_plan(tool_call: dict, state: dict, runtime: ToolRuntime) -> str:
-    """The approval prompt for db_commit_plan: the plan's measured numbers."""
-    plan = decisions.latest_plan(state.get("decisions", []))
-    if plan is None or plan["verdict"] != Verdict.ACCEPT:
-        return "No accepted plan: approving commits nothing."
-    return decisions.plan_text(plan)
-
-
 @tool
 def db_decisions(runtime: ToolRuntime) -> str:
     """List every trial, plan and commit so far, sorted into categories, with the harness's verification.
@@ -254,4 +271,4 @@ def db_decisions(runtime: ToolRuntime) -> str:
     return decisions.report(runtime.state.get("decisions", []))
 
 
-DB_TOOLS = [db_schema, db_slow_queries, db_explain, db_trial, db_plan, db_commit_plan, db_decisions]
+DB_TOOLS = [db_begin, db_schema, db_slow_queries, db_explain, db_trial, db_plan, db_commit_plan, db_decisions]

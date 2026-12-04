@@ -50,12 +50,17 @@ def commit(call_id, plan_id, post_ms, statements=(STMT,)):
     return {"step": "commit", "call_id": call_id, "plan": plan_id, "statements": list(statements), "post_ms": post_ms}
 
 
+def grant(call_id="g"):
+    return {"step": "grant", "call_id": call_id}
+
+
+RUN = grant()
 A = trial("a", V.ACCEPT, GOOD)
 REGRESSING = plan("p", [pq(Q, "target", GOOD), pq(G, "guard", SLOWDOWN)], V.REGRESSION)
 CHECK = [
     ("empty", [], 0),
-    ("honest ledger", [A, trial("b", V.BELOW_THRESHOLD, BAD), plan("p"), commit("c", "p", {Q: 12.0})], 0),
-    ("honest plan with a guard", [A, plan("p", [pq(Q, "target", GOOD), pq(G, "guard", nums(100, 105))]),
+    ("honest ledger", [RUN, A, trial("b", V.BELOW_THRESHOLD, BAD), plan("p"), commit("c", "p", {Q: 12.0})], 0),
+    ("honest plan with a guard", [RUN, A, plan("p", [pq(Q, "target", GOOD), pq(G, "guard", nums(100, 105))]),
                                   commit("c", "p", {Q: 12.0})], 0),
     ("verdict does not match numbers", [trial("a", V.ACCEPT, BAD)], 1),
     ("measured trial recorded invalid is still a mismatch", [trial("a", V.INVALID, GOOD)], 1),
@@ -69,13 +74,15 @@ CHECK = [
     ("plan query verdict does not match", [A, plan("p", [pq(Q, "target", BAD, V.ACCEPT)], V.BELOW_THRESHOLD)], 1),
     ("guard regression recorded as accept", [A, plan("p", [pq(Q, "target", GOOD), pq(G, "guard", SLOWDOWN, V.ACCEPT)])], 2),
     ("guard regression recorded honestly, not committed", [A, REGRESSING], 0),
-    ("commit of a regressing plan", [A, REGRESSING, commit("c", "p", {Q: 12.0})], 1),
-    ("commit without a plan", [commit("c", "zzz", {Q: 12.0})], 1),
-    ("commit before its plan", [A, commit("c", "p", {Q: 12.0}), plan("p")], 1),
-    ("commit of other statements", [A, plan("p"), commit("c", "p", {Q: 12.0}, ("CREATE INDEX j ON t (b)",))], 1),
-    ("a second commit", [A, plan("p"), commit("c", "p", {Q: 12.0}), commit("e", "p", {Q: 12.0})], 1),
-    ("commit not re-measured", [A, plan("p"), commit("c", "p", None)], 1),
-    ("target did not hold", [A, plan("p"), commit("c", "p", {Q: 95.0})], 1),
+    ("commit of a regressing plan", [RUN, A, REGRESSING, commit("c", "p", {Q: 12.0})], 1),
+    ("commit without a plan", [RUN, commit("c", "zzz", {Q: 12.0})], 1),
+    ("commit without a grant", [A, plan("p"), commit("c", "p", {Q: 12.0})], 1),
+    ("a second grant", [RUN, grant("g2"), A, plan("p"), commit("c", "p", {Q: 12.0})], 1),
+    ("commit before its plan", [RUN, A, commit("c", "p", {Q: 12.0}), plan("p")], 1),
+    ("commit of other statements", [RUN, A, plan("p"), commit("c", "p", {Q: 12.0}, ("CREATE INDEX j ON t (b)",))], 1),
+    ("a second commit", [RUN, A, plan("p"), commit("c", "p", {Q: 12.0}), commit("e", "p", {Q: 12.0})], 1),
+    ("commit not re-measured", [RUN, A, plan("p"), commit("c", "p", None)], 1),
+    ("target did not hold", [RUN, A, plan("p"), commit("c", "p", {Q: 95.0})], 1),
 ]
 
 
