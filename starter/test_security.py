@@ -10,6 +10,7 @@ from langchain_core.tools import tool
 from langgraph.types import Command
 from pydantic import Field
 
+import security
 from pg_tools import make_pg_tools
 from security import (SQL_ARGS, SecurityMiddleware, SqlPolicy, create_guarded_agent, path_refusal, refusal,
                       sanitize, shell_refusal, sql_refusal)
@@ -470,3 +471,12 @@ def test_create_guarded_agent_rejects_unguardable_subagents(pg_tools):
                  {"name": "x", "description": "d", "graph_id": "g"}):
         with pytest.raises(ValueError, match="cannot be added"):
             create_guarded_agent(model=model, tools=pg_tools, subagents=[spec])
+
+
+
+def test_general_purpose_subagent_keeps_the_skills(monkeypatch):
+    received = {}
+    monkeypatch.setattr(security, "create_deep_agent", lambda **kwargs: received.update(kwargs))
+    create_guarded_agent(model="any", skills=["/skills/"])
+    (gp,) = [s for s in received["subagents"] if s["name"] == "general-purpose"]
+    assert gp["skills"] == ["/skills/"]

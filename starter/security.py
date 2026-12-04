@@ -295,6 +295,7 @@ def create_guarded_agent(**kwargs):
             raise ValueError(f"subagent {spec['name']!r} is precompiled or remote, so the security "
                              "middleware cannot be added to it; declare it with a plain spec")
     if not any(s["name"] == GENERAL_PURPOSE_SUBAGENT["name"] for s in specs):
-        specs.append(GENERAL_PURPOSE_SUBAGENT)
+        # deepagents passes `skills` only to the general-purpose subagent it adds itself
+        specs.append({**GENERAL_PURPOSE_SUBAGENT, **({"skills": kwargs["skills"]} if kwargs.get("skills") else {})})
     guarded = [{**s, "middleware": [*s.get("middleware", []), guard]} for s in specs]
     return create_deep_agent(**kwargs, subagents=guarded, middleware=middleware)
