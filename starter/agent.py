@@ -20,7 +20,7 @@ from langgraph.checkpoint.memory import InMemorySaver         # remembers the co
 from sandbox_setup import (INPUTS, LOCAL_OUTPUTS, download_outputs, ensure_setup, get_or_create_sandbox,
                            load_env, model_name, trace_location)
 from graph import system_prompt                               # same prompt as in Studio
-from security import create_guarded_agent                    # create_deep_agent + the security middleware
+from security import create_guarded_agent
 
 HERE = Path(__file__).resolve().parent
 

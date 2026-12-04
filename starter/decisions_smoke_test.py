@@ -70,7 +70,6 @@ def setup() -> None:
 
 
 def unfence(text: str) -> str:
-    """The tool's own text: security.py wraps every result in <tool_output ...> ... </tool_output>."""
     return text.split("\n", 1)[1].rsplit("\n", 1)[0] if text.startswith("<tool_output") else text
 
 

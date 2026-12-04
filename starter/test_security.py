@@ -1,4 +1,3 @@
-"""Tests for security.py. Run from starter/: uv run pytest -q test_security.py"""
 import asyncio
 from types import SimpleNamespace
 from typing import Any
@@ -234,7 +233,6 @@ def test_path_refuses(path):
 
 
 def test_refusal_dispatch():
-    # SQL is checked by argument name, whatever the tool is called
     assert refusal("apply_change", {"ddl": "DROP TABLE users"})
     assert refusal("some_new_tool", {"statement": "DROP TABLE users"})
     assert refusal("db_sample", {"query": "DELETE FROM users", "limit": 5})
@@ -408,8 +406,6 @@ def test_every_tool_argument_is_classified():
 
 
 class ScriptedModel(GenericFakeChatModel):
-    """Replays a scripted list of replies and records every message list it is asked about."""
-
     seen: list[Any] = Field(default_factory=list)
 
     def bind_tools(self, tools, **kwargs):

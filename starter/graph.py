@@ -17,7 +17,7 @@ from langgraph_sdk.runtime import ServerRuntime
 
 from pg_tools import make_pg_tools
 from sandbox_setup import INPUTS, OUTPUTS, ensure_setup, get_or_create_sandbox, model_name
-from security import create_guarded_agent                    # create_deep_agent + the security middleware
+from security import create_guarded_agent
 
 PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "system.md"
 
