@@ -12,6 +12,7 @@ superuser, and a user-defined function with side effects called from a SELECT is
 shell rules are a tripwire, not a boundary: a determined obfuscation gets through. Injection flags
 are advisory; the fence and the system prompt rule do the real work.
 """
+import fnmatch
 import posixpath
 import re
 from dataclasses import replace
@@ -51,6 +52,9 @@ WRITE_NODES = (ast.InsertStmt, ast.UpdateStmt, ast.DeleteStmt, ast.MergeStmt)
 DENIED_FUNCTIONS = frozenset({
     "set_config", "nextval", "setval", "pg_notify", "query_to_xml", "query_to_xml_and_xmlschema",
     "query_to_xmlschema", "cursor_to_xml", "cursor_to_xmlschema", "pg_stat_file", "pg_current_logfile",
+    "pg_hba_file_rules", "pg_ident_file_mappings", "pg_show_all_file_settings",
+    "pg_copy_logical_replication_slot", "pg_copy_physical_replication_slot",
+    "get_raw_page", "heap_page_items", "heap_page_item_attrs",
 })
 DENIED_FUNCTION_PREFIXES = (
     "pg_read_", "pg_ls_", "pg_file_", "lo_", "dblink", "pg_terminate_backend", "pg_cancel_backend",
@@ -74,7 +78,7 @@ _PG_BINARIES = ("psql pg_ctl pg_ctlcluster pg_dump pg_dumpall pg_restore pg_base
 SHELL_RULES: tuple[tuple[str, str], ...] = (
     (r"\b(?:" + "|".join(_PG_BINARIES) + r")\b",
      "the shell has no database access; use the database tools (get_stats, evaluate, apply_change, ...)"),
-    (r"\b(?:psycopg\w*|asyncpg|pg8000|sqlalchemy)\b|postgres(?:ql)?://",
+    (r"\b(?:psycopg\w*|asyncpg|pg8000|sqlalchemy|libpq)\b|\bPQ(?:connect|exec)\w*\b|postgres(?:ql)?://",
      "database drivers and connection strings are not allowed in the shell; use the database tools"),
     (r"/var/lib/postgresql|/var/run/postgresql|/etc/postgresql|\bPGDATA\b|pg_hba\.conf|postgresql\.conf"
      r"|postgresql\.auto\.conf|\.pgpass|\bPGPASS\w*",
@@ -89,6 +93,18 @@ SHELL_RULES: tuple[tuple[str, str], ...] = (
      "measurement cannot be skipped"),
     (r"_harness", "the harness evidence is off limits to the shell; read it with read_file"),
 )
+# Bash expands globs and braces after this check. A token is one such expansion piece.
+_GLOB_FRAGMENT = re.compile(r"[^\s'\"|;<>()]*[*?\[{][^\s'\"|;<>()]*")
+_GLOB_TARGETS = (
+    *[name for binary in _PG_BINARIES for name in (binary, f"/usr/bin/{binary}", f"/bin/{binary}")],
+    "pg_run.py", "pg_run.env",
+    "/root/workspace/pg_run.py", "/root/workspace/pg_run.env",
+    "/root/workspace/outputs/_harness",
+    "/root/workspace/outputs/_harness/before.json",
+    "/root/workspace/outputs/_harness/before.sha256",
+    "/root/workspace/outputs/_harness/baseline.json",
+    "/root/workspace/outputs/_harness/evidence.json",
+)
 
 PATH_TOOLS = frozenset({"write_file", "edit_file", "delete"})
 PROTECTED_FILES = frozenset({"/root/workspace/pg_run.py", "/root/workspace/pg_run.env"})   # harness code, DB URL
@@ -99,8 +115,9 @@ _KEYS = r"password|passwd|pgpassword|api[_-]?key|secret|access_token|auth_token"
 # (pattern, replacement); `\1` keeps the part of the match that is not the secret.
 REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(p, re.I | re.S), r) for p, r in (
-        (r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+(@)", rf"\1{REDACTED}\2"),
-        (rf"""(["']?(?:{_KEYS})["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'}}]+)""", rf"\1{REDACTED}"),
+        (r"(postgres(?:ql)?://[^:/@\s]*:)[^@\s]+(@)", rf"\1{REDACTED}\2"),
+        (rf"""(["']?(?:{_KEYS})(?:[_-][a-z0-9]+)?["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;"'}}]+)""", rf"\1{REDACTED}"),
+        (r"""(\bpassword\s+)(?:"[^"]*"|'[^']*')""", rf"\1'{REDACTED}'"),
         (r"sk-ant-[\w-]{10,}", REDACTED),
         (r"sk-[\w-]{20,}", REDACTED),
         (r"lsv2_\w{10,}", REDACTED),
@@ -183,11 +200,41 @@ def _node_refusal(node) -> str | None:
     return None
 
 
+def _brace_variants(fragment: str) -> list[str]:
+    match = re.search(r"\{([^{}]*)\}", fragment)
+    if not match:
+        return [fragment]
+    head, tail = fragment[:match.start()], fragment[match.end():]
+    return [head + part + tail for part in match.group(1).split(",")]
+
+
+def _glob_hits(candidate: str) -> bool:
+    """True when bash could expand `candidate` into the harness or a database client."""
+    literal = sum(c.isalnum() for c in candidate)
+    for target in _GLOB_TARGETS:
+        if fnmatch.fnmatchcase(target, candidate):
+            if "/" in candidate or literal >= 2:
+                return True
+        elif "/" not in candidate and literal >= 2 and fnmatch.fnmatchcase(target.rsplit("/", 1)[-1], candidate):
+            return True
+    return False
+
+
+def _glob_refusal(command: str) -> str | None:
+    for fragment in _GLOB_FRAGMENT.findall(command):
+        if any(_glob_hits(candidate) for candidate in _brace_variants(fragment)):
+            return ("shell globs and brace expansion cannot name the harness or a database client; "
+                    "use the exact path and the database tools")
+    return None
+
+
 def shell_refusal(command: object) -> str | None:
     if not isinstance(command, str):
         return "the command must be a string"
     if HARNESS_SETUP_REPORT.fullmatch(command):
         return None
+    if reason := _glob_refusal(command):
+        return reason
     for pattern, reason in SHELL_RULES:
         if re.search(pattern, command, re.I):
             return reason
@@ -222,8 +269,7 @@ def refusal(tool_name: str, args: dict) -> str | None:
 
 def sanitize(text: str, tool_name: str) -> str:
     """Redact secrets, flag injection phrases, neutralize the fence tag, then fence the result."""
-    for pattern, replacement in REDACTIONS:
-        text = pattern.sub(replacement, text)
+    text = _redact(text)
     flags = [name for pattern, name in INJECTION_FLAGS if pattern.search(text)]
     text = FENCE_TAG.sub(r"&lt;\1tool_output", text)
     if flags:
@@ -235,7 +281,8 @@ def sanitize(text: str, tool_name: str) -> str:
 def _clean_message(message: ToolMessage, tool_name: str) -> ToolMessage:
     if isinstance(message.content, str):
         return message.model_copy(update={"content": sanitize(message.content, tool_name)})
-    blocks = [{**b, "text": sanitize(b["text"], tool_name)} if isinstance(b, dict) and b.get("type") == "text" else b
+    blocks = [{**b, "text": sanitize(b["text"], tool_name)}
+              if isinstance(b, dict) and isinstance(b.get("text"), str) else b
               for b in message.content]
     return message.model_copy(update={"content": blocks})
 
@@ -250,8 +297,14 @@ def _clean(result: ToolMessage | Command, tool_name: str) -> ToolMessage | Comma
     return replace(result, update={**result.update, "messages": cleaned})
 
 
+def _redact(text: str) -> str:
+    for pattern, replacement in REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _refused(call: dict, reason: str) -> ToolMessage:
-    return ToolMessage(content=f"Refused by the security policy: {reason}", tool_call_id=call["id"],
+    return ToolMessage(content=f"Refused by the security policy: {_redact(reason)}", tool_call_id=call["id"],
                        name=call["name"], status="error")
 
 
