@@ -1,0 +1,3 @@
+# Agents experiment on a scratch copy; Re-measurement replays the Migration on a pristine snapshot
+
+Neither agent changes the database that gets judged. Each one experiments on a Scratch copy and hands over a Migration and its Claims. Re-measurement restores the Pristine snapshot, applies the Migration and measures the whole workload itself. We rejected applying changes in the loop with approval and rollback (the original plan) for two reasons. First, the scorer would have had to trust whatever state the agent left behind: half-applied indexes, stale statistics, warm caches. Second, a human would have had to approve every trial during the demo. With this design, Submission is the only approval-gated action.
