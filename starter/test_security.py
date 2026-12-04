@@ -156,6 +156,7 @@ PATH_REFUSED = [
     "/root/workspace/outputs/../pg_run.py",
     "root/workspace/pg_run.py",
     "//root/workspace/pg_run.py",
+    "/root/workspace/pg_run.env",
     "/root/workspace/outputs/_harness",
     "/root/workspace/outputs/_harness/baseline.json",
     "/root/workspace/outputs/_harness/../_harness/evidence.json",

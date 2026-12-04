@@ -91,7 +91,7 @@ SHELL_RULES: tuple[tuple[str, str], ...] = (
 )
 
 PATH_TOOLS = frozenset({"write_file", "edit_file", "delete"})
-PROTECTED_FILE = "/root/workspace/pg_run.py"
+PROTECTED_FILES = frozenset({"/root/workspace/pg_run.py", "/root/workspace/pg_run.env"})   # harness code, DB URL
 PROTECTED_DIR = "/root/workspace/outputs/_harness"
 
 REDACTED = "[REDACTED]"
@@ -198,7 +198,7 @@ def path_refusal(file_path: object) -> str | None:
     if not isinstance(file_path, str):
         return "file_path must be a string"
     path = "/" + posixpath.normpath(file_path.replace("\\", "/")).lstrip("/")   # as deepagents resolves it
-    if path == PROTECTED_FILE or path == PROTECTED_DIR or path.startswith(PROTECTED_DIR + "/"):
+    if path in PROTECTED_FILES or path == PROTECTED_DIR or path.startswith(PROTECTED_DIR + "/"):
         return (f"{file_path} belongs to the measuring harness and cannot be changed; "
                 "use the tools apply_change, evaluate, accept_change and rollback instead")
     return None
