@@ -5,7 +5,8 @@ Building blocks (plain functions, no state: every call opens its own connection)
   `sample(query)` returns a few rows, e.g. to find real values for a query's $1 placeholders.
 - Measure: `explain(query)` runs EXPLAIN ANALYZE (1 warm-up + N runs) and always rolls back.
 - Try: `trial(query, changes, rewrite, others)` measures the target and each other query before
-  and after a change, in ONE transaction that always rolls back, so nothing the agent tries ever sticks.
+  and after a change, in ONE transaction that always rolls back, so nothing the agent tries ever
+  sticks. `plan_trial(queries, changes)` does the same for several queries and all the changes together.
 - Keep: `commit_index(statement)` applies one CREATE INDEX for real. The only write there is.
 - Guard: every statement from the agent goes through `_guard` first. It parses the SQL with
   pglast and allows exactly one statement of an allowed kind (see ALLOWED). Without it,
@@ -312,6 +313,27 @@ def trial(query: str, changes: tuple[str, ...] | list[str] = (), rewrite: str | 
                 return Trial(baseline, candidate, None, None, compared)
             original = _fingerprint(conn, query)
             return Trial(baseline, candidate, original == _fingerprint(conn, rewrite), original[0], compared)
+        finally:
+            conn.rollback()
+
+
+def plan_trial(queries: list[str], changes: list[str], runs: int = 5) -> list[tuple[Measurement, Measurement]]:
+    """Measure every query, apply every change, measure every query again: (baseline, candidate) per query.
+
+    One transaction that always rolls back, so the indexes are measured together, as a commit would leave them.
+    """
+    for query in queries:
+        _guard(query, "query")
+    for change in changes:
+        _guard(change, "change")
+    with connect() as conn:
+        try:
+            _sandbox(conn)
+            baselines = [_measure(conn, q, runs) for q in queries]
+            for change in changes:
+                conn.execute(_text(change))
+            _check_indexes_usable(conn)
+            return list(zip(baselines, [_measure(conn, q, runs) for q in queries]))
         finally:
             conn.rollback()
 

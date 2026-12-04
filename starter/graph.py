@@ -16,7 +16,7 @@ from deepagents.backends.langsmith import LangSmithSandbox    # sandbox = file s
 from langchain_core.runnables import RunnableConfig
 from langgraph_sdk.runtime import ServerRuntime
 
-from db_tools import DB_TOOLS, TuningState
+from db_tools import DB_TOOLS, GRANT_TEXT, TuningState, needs_grant
 from sandbox_setup import INPUTS, OUTPUTS, ensure_setup, get_or_create_sandbox, model_name
 
 PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "system.md"
@@ -43,7 +43,7 @@ async def agent(config: RunnableConfig, runtime: ServerRuntime):
         backend=backend,                                      # gives the agent file tools + `execute`
         tools=DB_TOOLS,                                       # DB tuning tools (db_tools.py)
         state_schema=TuningState,                             # decision ledger in agent state
-        interrupt_on={"db_commit_index": True},               # a human approves every commit
+        interrupt_on={"db_begin": {"allowed_decisions": ["approve", "reject"], "description": GRANT_TEXT, "when": needs_grant}},
     )
 
 

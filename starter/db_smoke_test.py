@@ -168,7 +168,7 @@ def run() -> None:
                                                          "WHERE status LIKE '%pe%'", "limit": 3}),
     }
     check(all(isinstance(v, str) and v and not v.startswith("ERROR") for v in out.values()),
-          "7. each read tool returns text (db_trial and db_commit_index need agent state: decisions_smoke_test.py)")
+          "7. each read tool returns text (db_trial, db_plan and db_commit_plan need agent state: decisions_smoke_test.py)")
     check(out["db_sample"].startswith("customer_id | status") and out["db_sample"].endswith("(3 rows)"),
           f"7. db_sample shows rows (LIKE '%...%' works): {out['db_sample'].splitlines()[1]}")
     errors = [
@@ -176,7 +176,7 @@ def run() -> None:
         db_tools.db_explain.invoke({"query": f"SELECT * FROM {SCHEMA}.missing"}),
     ]
     check(all(e.startswith("ERROR:") for e in errors), f"7. failures come back as ERROR text: {errors[0]!r}")
-    check(len(db_tools.DB_TOOLS) == 7, "7. DB_TOOLS lists 7 tools")
+    check(len(db_tools.DB_TOOLS) == 9, "7. DB_TOOLS lists 9 tools")
 
     held_query = f"SELECT id FROM {HELD} WHERE k = 123"
     holder = psycopg.connect(os.environ["DATABASE_URL"])

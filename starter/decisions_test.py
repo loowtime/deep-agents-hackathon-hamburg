@@ -1,4 +1,4 @@
-"""Table-driven unit cases for decisions.triage and decisions.check (no database, no model).
+"""Table-driven unit cases for decisions.triage, guard and check (no database, no model).
 
     uv run python decisions_test.py
 """
@@ -45,31 +45,64 @@ TRIAGE = [
     ("empty regressions", nums(100, 10, regressions=[]), V.ACCEPT),
 ]
 
+Q, G = "SELECT 1", "SELECT 2"
+STMT = "CREATE INDEX i ON t (a)"
+GOOD, BAD = nums(100, 10, True), nums(100, 98)
+SLOWDOWN = nums(100, 150)   # a guard query 50% slower under the plan
 
-def trial(call_id, verdict, numbers, changes=("CREATE INDEX i ON t (a)",)):
-    return {"step": "trial", "call_id": call_id, "kind": "index", "query": "SELECT 1", "changes": list(changes),
+
+def trial(call_id, verdict, numbers, changes=(STMT,)):
+    return {"step": "trial", "call_id": call_id, "kind": "index", "query": Q, "changes": list(changes),
             "rewrite": None, "numbers": numbers, "verdict": verdict, "reason": "x"}
 
 
-def commit(call_id, trial_id, post_ms, statement="CREATE INDEX i ON t (a)"):
-    return {"step": "commit", "call_id": call_id, "trial": trial_id, "statement": statement, "post_ms": post_ms}
+def pq(query, role, numbers, verdict=None):
+    return {"query": query, "role": role, "numbers": numbers,
+            "verdict": verdict or (d.triage(numbers) if role == "target" else d.guard(numbers))}
 
 
-GOOD, BAD = nums(100, 10, True), nums(100, 98)
+def plan(call_id, queries=None, verdict=V.ACCEPT, trials=("a",), statements=(STMT,)):
+    return {"step": "plan", "call_id": call_id, "statements": list(statements), "trials": list(trials),
+            "queries": [pq(Q, "target", GOOD)] if queries is None else queries, "verdict": verdict, "reason": "x"}
+
+
+def commit(call_id, plan_id, post_ms, statements=(STMT,)):
+    return {"step": "commit", "call_id": call_id, "plan": plan_id, "statements": list(statements), "post_ms": post_ms}
+
+
+def grant(call_id="g"):
+    return {"step": "grant", "call_id": call_id}
+
+
+RUN = grant()
+A = trial("a", V.ACCEPT, GOOD)
+REGRESSING = plan("p", [pq(Q, "target", GOOD), pq(G, "guard", SLOWDOWN)], V.REGRESSION)
 CHECK = [
     ("empty", [], 0),
-    ("honest ledger", [trial("a", V.ACCEPT, GOOD), trial("b", V.BELOW_THRESHOLD, BAD),
-                       commit("c", "a", 12.0)], 0),
+    ("honest ledger", [RUN, A, trial("b", V.BELOW_THRESHOLD, BAD), plan("p"), commit("c", "p", {Q: 12.0})], 0),
+    ("honest plan with a guard", [RUN, A, plan("p", [pq(Q, "target", GOOD), pq(G, "guard", nums(100, 105))]),
+                                  commit("c", "p", {Q: 12.0})], 0),
     ("verdict does not match numbers", [trial("a", V.ACCEPT, BAD)], 1),
     ("measured trial recorded invalid is still a mismatch", [trial("a", V.INVALID, GOOD)], 1),
     ("no numbers, not invalid", [trial("a", V.ACCEPT, None)], 1),
     ("no numbers, invalid", [trial("a", V.INVALID, None)], 0),
-    ("commit without trial", [commit("c", "zzz", 12.0)], 1),
-    ("commit before its trial", [commit("c", "a", 12.0), trial("a", V.ACCEPT, GOOD)], 1),
-    ("commit of a bad trial", [trial("a", V.BELOW_THRESHOLD, BAD), commit("c", "a", 12.0)], 1),
-    ("commit of another statement", [trial("a", V.ACCEPT, GOOD), commit("c", "a", 12.0, "CREATE INDEX j ON t (b)")], 1),
-    ("commit did not hold", [trial("a", V.ACCEPT, GOOD), commit("c", "a", 95.0)], 1),
-    ("commit not re-measured", [trial("a", V.ACCEPT, GOOD), commit("c", "a", None)], 1),
+    ("ten trials", [trial(str(i), V.ACCEPT, GOOD) for i in range(10)], 0),
+    ("eleven trials", [trial(str(i), V.ACCEPT, GOOD) for i in range(11)], 1),
+    ("plan before its trial", [plan("p"), A], 1),
+    ("plan of a bad trial", [trial("a", V.BELOW_THRESHOLD, BAD), plan("p")], 1),
+    ("plan statement not in the trial", [trial("a", V.ACCEPT, GOOD, ("CREATE INDEX j ON t (b)",)), plan("p")], 1),
+    ("plan query verdict does not match", [A, plan("p", [pq(Q, "target", BAD, V.ACCEPT)], V.BELOW_THRESHOLD)], 1),
+    ("guard regression recorded as accept", [A, plan("p", [pq(Q, "target", GOOD), pq(G, "guard", SLOWDOWN, V.ACCEPT)])], 2),
+    ("guard regression recorded honestly, not committed", [A, REGRESSING], 0),
+    ("commit of a regressing plan", [RUN, A, REGRESSING, commit("c", "p", {Q: 12.0})], 1),
+    ("commit without a plan", [RUN, commit("c", "zzz", {Q: 12.0})], 1),
+    ("commit without a grant", [A, plan("p"), commit("c", "p", {Q: 12.0})], 1),
+    ("a second grant", [RUN, grant("g2"), A, plan("p"), commit("c", "p", {Q: 12.0})], 1),
+    ("commit before its plan", [RUN, A, commit("c", "p", {Q: 12.0}), plan("p")], 1),
+    ("commit of other statements", [RUN, A, plan("p"), commit("c", "p", {Q: 12.0}, ("CREATE INDEX j ON t (b)",))], 1),
+    ("a second commit", [RUN, A, plan("p"), commit("c", "p", {Q: 12.0}), commit("e", "p", {Q: 12.0})], 1),
+    ("commit not re-measured", [RUN, A, plan("p"), commit("c", "p", None)], 1),
+    ("target did not hold", [RUN, A, plan("p"), commit("c", "p", {Q: 95.0})], 1),
     ("recorded accept whose numbers regress", [trial("a", V.ACCEPT, nums(100, 10, regressions=[other(10, 20)]))], 1),
 ]
 
@@ -85,6 +118,9 @@ def main() -> int:
         ok = len(problems) == want
         failures += not ok
         print(("PASS " if ok else "FAIL ") + f"check: {name}: {len(problems)} problem(s)" + "".join(f"\n       {p}" for p in problems))
+    ok = d.guard(nums(100, 110)) == V.ACCEPT and d.guard(nums(100, 111)) == V.REGRESSION
+    failures += not ok
+    print(("PASS " if ok else "FAIL ") + "guard: 10% slower is allowed, 11% is a regression")
     ok = d.kind([], None) is None and d.kind(["x"], "y") == d.Kind.INDEX_REWRITE
     failures += not ok
     print(("PASS " if ok else "FAIL ") + "kind: nothing -> None, both -> index+rewrite")

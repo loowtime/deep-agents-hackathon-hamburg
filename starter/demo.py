@@ -49,7 +49,7 @@ def _print_tool(message) -> None:
                 print(line)
                 break
         return
-    if name == "db_commit_index" or lines[0].startswith("committed") or lines[0].startswith("ERROR:"):
+    if name in {"db_begin", "db_plan", "db_commit_plan"} or lines[0].startswith(("committed", "ERROR:", "Indexes:")):
         print(text)
 
 
@@ -76,7 +76,7 @@ def run_act(broken: bool) -> tuple[list[dict], list[str]]:
     previous = db_tools.EVAL_DISABLED
     db_tools.EVAL_DISABLED = broken
     try:
-        agent = tuner.build(FakeModel(messages=iter(script())), checkpointer=InMemorySaver())
+        agent = tuner.build(FakeModel(messages=iter(script(plan_good=not broken))), checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": uuid.uuid4().hex}, "recursion_limit": 50}
         seen: set[str] = set()
         result = agent.invoke({"messages": [("user", "Tune this query.")]}, config)
@@ -86,8 +86,8 @@ def run_act(broken: bool) -> tuple[list[dict], list[str]]:
             requests = result["__interrupt__"][0].value["action_requests"]
             approvals = []
             for request in requests:
-                statement = request["args"]["statement"]
-                print(f"Paused before {request['name']}. Approved. {statement}")
+                detail = (request.get("args") or {}).get("statement") or request.get("description") or ""
+                print(f"Paused before {request['name']}. Approved. {detail}".rstrip())
                 approvals.append({"type": "approve"})
             result = agent.invoke(Command(resume={"decisions": approvals}), config)
             for message in _new_tools(result, seen):

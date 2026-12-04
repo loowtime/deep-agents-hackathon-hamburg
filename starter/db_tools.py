@@ -1,22 +1,25 @@
 """LangChain tools that give the agent its database: a thin text layer over db.py.
 
 Building blocks
-- Seven `@tool` functions: read the schema, read the workload, read sample rows, measure a query,
-  try a change in a sandbox that always rolls back, keep one index, and list the decisions so far.
-  Their docstrings are the agent's instructions.
-- Every trial and commit is recorded in the agent's own state (`TuningState.decisions`, see
-  decisions.py). Code triages each trial into a verdict; db_commit_index only commits an index that
-  an `accept` trial covers, then re-measures the query.
-- `EVAL_DISABLED=1` is the deliberately broken harness: every measured trial is accepted without
-  triage and nothing is re-measured after a commit. verify_decisions.py catches it.
+- Nine `@tool` functions: approve the run, read the schema, read the workload, read sample rows,
+  measure a query, try a change in a sandbox that always rolls back, plan the accepted indexes,
+  commit the plan, and list the decisions so far. Their docstrings are the agent's instructions.
+- Every grant, trial, plan and commit is recorded in the agent's own state (`TuningState.decisions`,
+  see decisions.py). The human approves the run once, up front, through `db_begin`. Code triages each
+  trial into a verdict. A trial that speeds its query but slows another is rejected. db_plan only
+  plans indexes that an `accept` trial covers and measures them all together on every trialed query;
+  db_commit_plan commits that plan, then re-measures. It does not ask again.
+- `EVAL_DISABLED=1` is the deliberately broken harness: every measured trial and plan is accepted
+  without triage and nothing is re-measured after a commit. verify_decisions.py catches it.
 - Each tool returns compact text. A rejected or failed statement comes back as `ERROR: <message>`
   (not an exception), so the agent reads it and tries again.
 
-Wire it into the agent (graph.py / agent.py):
+Wire it into the agent (graph.py / agent.py / tuner.py):
 
-    from db_tools import DB_TOOLS, TuningState
+    from db_tools import DB_TOOLS, GRANT_TEXT, TuningState, needs_grant
     create_deep_agent(..., tools=DB_TOOLS, state_schema=TuningState,
-                      interrupt_on={"db_commit_index": True})   # a human approves every commit
+                      interrupt_on={"db_begin": {"allowed_decisions": ["approve", "reject"],
+                                                 "description": GRANT_TEXT, "when": needs_grant}})
 
 Needs DATABASE_URL (starter/.env). The SQL safety checks live in db.py.
 """
@@ -40,6 +43,16 @@ from decisions import Verdict, ms
 
 EVAL_DISABLED = os.environ.get("EVAL_DISABLED") == "1"
 
+GRANT_TEXT = (
+    "Approve this tuning run once. The agent will trial indexes, which roll back, "
+    "and may commit one accepted plan. You will not be asked again."
+)
+
+
+def needs_grant(request) -> bool:
+    """Interrupt db_begin only while this run has no grant. Stable across resume: the grant is recorded after approval."""
+    return not decisions.granted(request.state.get("decisions", []))
+
 
 class TuningState(DeepAgentState):
     decisions: Annotated[list[dict], operator.add]
@@ -54,6 +67,18 @@ def _record(runtime: ToolRuntime, event: dict, text: str) -> Command:
         "decisions": [event],
         "messages": [ToolMessage(text, tool_call_id=runtime.tool_call_id)],
     })
+
+
+def _numbers(baseline: db.Measurement, candidate: db.Measurement, same_results: bool | None,
+             result_rows: int | None = None, others: tuple[db.Other, ...] = ()) -> decisions.Numbers:
+    return {
+        "baseline_ms": baseline.median_ms, "baseline_min_ms": baseline.min_ms, "baseline_max_ms": baseline.max_ms,
+        "candidate_ms": candidate.median_ms, "candidate_min_ms": candidate.min_ms,
+        "candidate_max_ms": candidate.max_ms, "same_results": same_results, "result_rows": result_rows,
+        "regressions": [{"query": o.query, "before_ms": o.before.median_ms, "before_min_ms": o.before.min_ms,
+                         "before_max_ms": o.before.max_ms, "after_ms": o.after.median_ms,
+                         "after_min_ms": o.after.min_ms, "after_max_ms": o.after.max_ms} for o in others],
+    }
 
 
 def _text_or_error(fn):
@@ -72,6 +97,20 @@ def _measurement(m: db.Measurement) -> str:
         f"median {ms(m.median_ms)} ms (min {ms(m.min_ms)}, max {ms(m.max_ms)}, {m.runs} runs), "
         f"cost {m.total_cost:.1f}, buffers hit {m.shared_hit} read {m.shared_read}\n{m.plan}"
     )
+
+
+@tool
+def db_begin(runtime: ToolRuntime) -> Command | str:
+    """Ask the human to approve this tuning run. Call this once, before anything else.
+
+    The human approves or rejects the whole run. After approval, trials and the one commit proceed
+    without another ask. If the run is already approved, do not call this again.
+    """
+    if decisions.granted(runtime.state.get("decisions", [])):
+        return "ERROR: the human approves once per run, and this run is already approved."
+    grant: decisions.Grant = {"step": "grant", "call_id": runtime.tool_call_id}
+    return _record(runtime, grant,
+                   "approved: this run may trial and commit one accepted plan. You will not be asked again.")
 
 
 @tool
@@ -139,15 +178,18 @@ def db_trial(query: str, runtime: ToolRuntime, changes: list[str] = [], rewrite:
     that slows another query. With a rewrite it also checks that both return the same rows
     (same_results). `query`, `rewrite`, and each entry of `others` must be single plain SELECTs with
     concrete values (no $1 placeholders). The first line is the verdict, decided by the harness: only
-    `accept` can be committed. Then both plans, then one line per other query. If the result says the
-    trial is inconclusive, retry later. Use db_commit_index to keep an index that was accepted.
+    `accept` can be planned. Then both plans, then one line per other query. If the result says the
+    trial is inconclusive, retry later. At most 10 trials per run. Use db_plan to keep the indexes
+    that were accepted.
     """
-    event = {"step": "trial", "call_id": runtime.tool_call_id, "kind": None, "query": query,
+    if sum(e["step"] == "trial" for e in runtime.state.get("decisions", [])) >= decisions.MAX_TRIALS:
+        return f"ERROR: trial budget used up ({decisions.MAX_TRIALS} trials). Call db_plan with the accepted indexes."
+    event ={"step": "trial", "call_id": runtime.tool_call_id, "kind": None, "query": query,
              "changes": list(changes), "rewrite": rewrite, "numbers": None}
 
     def invalid(why: str) -> Command:
         event.update(verdict=Verdict.INVALID.value, reason=why)
-        return _record(runtime, event, f"{Verdict.INVALID.value}: {why}\nonly `accept` can be committed")
+        return _record(runtime, event, f"{Verdict.INVALID.value}: {why}\nonly `accept` can be planned")
 
     k = decisions.kind(changes, rewrite)
     if k is None:
@@ -158,19 +200,12 @@ def db_trial(query: str, runtime: ToolRuntime, changes: list[str] = [], rewrite:
         t = db.trial(query, changes, rewrite, others=others or [])
     except (db.UnsafeSQL, db.TrialInconclusive, psycopg.Error) as exc:
         return invalid(str(exc).strip() or type(exc).__name__)
-    n: decisions.Numbers = {
-        "baseline_ms": t.baseline.median_ms, "baseline_min_ms": t.baseline.min_ms, "baseline_max_ms": t.baseline.max_ms,
-        "candidate_ms": t.candidate.median_ms, "candidate_min_ms": t.candidate.min_ms,
-        "candidate_max_ms": t.candidate.max_ms, "same_results": t.same_results, "result_rows": t.result_rows,
-        "regressions": [{"query": o.query, "before_ms": o.before.median_ms, "before_min_ms": o.before.min_ms,
-                         "before_max_ms": o.before.max_ms, "after_ms": o.after.median_ms,
-                         "after_min_ms": o.after.min_ms, "after_max_ms": o.after.max_ms} for o in t.others],
-    }
+    n = _numbers(t.baseline, t.candidate, t.same_results, t.result_rows, t.others)
     verdict = Verdict.ACCEPT if EVAL_DISABLED else decisions.triage(n)
     why = "evaluation disabled" if EVAL_DISABLED else decisions.reason(verdict, n)
     event.update(numbers=n, verdict=verdict.value, reason=why)
     same = "n/a" if t.same_results is None else str(t.same_results).lower()
-    head = f"{verdict.value}: {why}" + ("" if verdict == Verdict.ACCEPT else "\nonly `accept` can be committed")
+    head = f"{verdict.value}: {why}" + ("" if verdict == Verdict.ACCEPT else "\nonly `accept` can be planned")
     other_lines = "".join(
         f"\nother {ms(o.before.median_ms)} -> {ms(o.after.median_ms)} ms  {o.query}" for o in t.others)
     return _record(runtime, event, (
@@ -181,40 +216,83 @@ def db_trial(query: str, runtime: ToolRuntime, changes: list[str] = [], rewrite:
 
 @tool
 @_text_or_error
-def db_commit_index(statement: str, runtime: ToolRuntime) -> Command | str:
-    """Apply one index to the real database. Permanent, and only allowed for an index that a db_trial accepted.
+def db_plan(statements: list[str], runtime: ToolRuntime) -> Command | str:
+    """Plan the indexes to keep: measure them all together before anything is committed. Nothing sticks.
 
-    `statement` must be one named, non-unique CREATE INDEX (no UNIQUE, no CONCURRENTLY), exactly as
-    it was in the accepted trial, for example `CREATE INDEX orders_customer_idx ON public.orders
-    (customer_id)`. The harness refuses anything else, then re-measures the query and reports
-    whether the speedup held. Running it twice is safe.
+    `statements` are named, non-unique CREATE INDEX statements (no UNIQUE, no CONCURRENTLY), each
+    exactly as it was in an accepted db_trial, for example `CREATE INDEX orders_customer_idx ON
+    public.orders (customer_id)`. Pass the best accepted index per query. The harness applies all of
+    them in one rolled-back transaction and measures every query you trialed: the queries the
+    indexes are for must stay at least 10% faster, and no other trialed query may get more than
+    10% slower. The result is the evidence table and the plan's verdict. Only an accepted plan can be
+    committed with db_commit_plan. If it is refused, drop the index that causes it and plan again.
     """
-    canonical = _canonical(statement)
-    trial = next((e for e in reversed(runtime.state.get("decisions", []))
-                  if e["step"] == "trial" and e["verdict"] == Verdict.ACCEPT and canonical in e["changes"]), None)
-    if trial is None:
-        return ("ERROR: no accepted trial for this index. Run db_trial with this exact CREATE INDEX in "
-                "`changes`; only a trial that ends in `accept` can be committed.")
-    db.commit_index(statement)
-    post_ms = None if EVAL_DISABLED else db.explain(trial["rewrite"] or trial["query"]).median_ms
-    event = {"step": "commit", "call_id": runtime.tool_call_id, "trial": trial["call_id"],
-             "statement": canonical, "post_ms": post_ms}
+    ledger = runtime.state.get("decisions", [])
+    canonical = list(dict.fromkeys(_canonical(s) for s in statements))
+    if not canonical:
+        return "ERROR: give at least one CREATE INDEX statement."
+    for statement in canonical:
+        if not db._guard(statement, "change").idxname:
+            return f"ERROR: give the index a name: CREATE INDEX <name> ON <table> (<columns>): {statement}"
+    covering = [decisions.covering_trial(ledger, s) for s in canonical]
+    uncovered = [s for s, t in zip(canonical, covering) if t is None]
+    if uncovered:
+        return ("ERROR: no accepted trial for: " + "; ".join(uncovered) + ". Run db_trial with this exact "
+                "CREATE INDEX in `changes`; only a trial that ends in `accept` can be planned.")
+    targets, guards = decisions.scope(covering, ledger)
+    measured = db.plan_trial(targets + guards, canonical)
+    queries: list[decisions.PlanQuery] = []
+    for query, role, (baseline, candidate) in zip(targets + guards, ["target"] * len(targets) + ["guard"] * len(guards), measured):
+        q: decisions.PlanQuery = {"query": query, "role": role, "numbers": _numbers(baseline, candidate, None), "verdict": ""}
+        q["verdict"] = (Verdict.ACCEPT if EVAL_DISABLED else decisions.judge_query(q)).value
+        queries.append(q)
+    verdict, why = (Verdict.ACCEPT, "evaluation disabled") if EVAL_DISABLED else decisions.judge_plan(queries)
+    plan: decisions.Plan = {"step": "plan", "call_id": runtime.tool_call_id, "statements": canonical,
+                            "trials": [t["call_id"] for t in covering], "queries": queries,
+                            "verdict": verdict.value, "reason": why}
+    next_step = ("call db_commit_plan: the human already approved this run" if verdict == Verdict.ACCEPT else
+                 "only an accepted plan can be committed: drop the index that causes it and call db_plan again")
+    return _record(runtime, plan, f"{decisions.plan_text(plan)}\n\n{next_step}")
+
+
+@tool
+@_text_or_error
+def db_commit_plan(runtime: ToolRuntime) -> Command | str:
+    """Commit the latest accepted plan: apply all its indexes to the real database. Permanent.
+
+    Takes no arguments. The human already approved this run through db_begin, so this does not ask
+    again. The harness re-measures each target query and reports whether its speedup held.
+    """
+    ledger = runtime.state.get("decisions", [])
+    if not decisions.granted(ledger):
+        return "ERROR: the human has not approved this run. Call db_begin first."
+    plan = decisions.latest_plan(ledger)
+    if plan is None or plan["verdict"] != Verdict.ACCEPT:
+        return "ERROR: no accepted plan. Call db_plan with the accepted indexes first."
+    if any(e["step"] == "commit" for e in ledger):
+        return "ERROR: the human approves once per run, and the plan is already committed. Call db_decisions."
+    for statement in plan["statements"]:
+        db.commit_index(statement)
+    targets = [q for q in plan["queries"] if q["role"] == "target"]
+    post_ms = None if EVAL_DISABLED else {q["query"]: db.explain(q["query"]).median_ms for q in targets}
+    commit: decisions.Commit = {"step": "commit", "call_id": runtime.tool_call_id, "plan": plan["call_id"],
+                                "statements": plan["statements"], "post_ms": post_ms}
+    head = "committed:\n" + "\n".join(f"- {s}" for s in plan["statements"])
     if post_ms is None:
-        return _record(runtime, event, f"committed: {canonical}\nnot re-measured after the commit")
-    base = trial["numbers"]["baseline_ms"]
-    held = base / max(post_ms, 1e-6) >= decisions.MIN_SPEEDUP
-    return _record(runtime, event, (
-        f"committed: {canonical}\npost-commit {ms(post_ms)} ms, {base / max(post_ms, 1e-6):.2f}x vs the trial "
-        f"baseline {ms(base)} ms: {'held' if held else 'did not hold'}"))
+        return _record(runtime, commit, f"{head}\nnot re-measured after the commit")
+    bad = decisions.unheld(plan, commit)
+    lines = [f"- {'did not hold' if q['query'] in bad else 'held'}: {q['query']}: baseline {ms(q['numbers']['baseline_ms'])} ms, "
+             f"post-commit {ms(post_ms[q['query']])} ms" for q in targets]
+    return _record(runtime, commit, "\n".join([head, *lines]))
 
 
 @tool
 def db_decisions(runtime: ToolRuntime) -> str:
-    """List every trial and commit so far, sorted into categories, with the harness's verification.
+    """List every trial, plan and commit so far, sorted into categories, with the harness's verification.
 
     Read-only. Call it at the end and reply with its output verbatim.
     """
     return decisions.report(runtime.state.get("decisions", []))
 
 
-DB_TOOLS = [db_schema, db_slow_queries, db_sample, db_explain, db_trial, db_commit_index, db_decisions]
+DB_TOOLS = [db_begin, db_schema, db_slow_queries, db_sample, db_explain, db_trial, db_plan, db_commit_plan, db_decisions]
