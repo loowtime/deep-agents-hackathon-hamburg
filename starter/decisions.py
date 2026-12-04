@@ -82,6 +82,16 @@ class Commit(TypedDict):
     post_ms: float | None      # the query re-measured after the commit; None = not measured
 
 
+def accepted_trial(ledger: list[dict], statement: str) -> dict | None:
+    """The latest trial that recorded `accept` and lists `statement` in its changes.
+
+    Reads the recorded verdict instead of recomputing one: with EVAL_DISABLED the harness accepts
+    trials the numbers reject, and the commit tool has to keep following that ledger.
+    """
+    return next((e for e in reversed(ledger)
+                 if e["step"] == "trial" and e["verdict"] == Verdict.ACCEPT and statement in e["changes"]), None)
+
+
 def kind(changes: list[str], rewrite: str | None) -> Kind | None:
     if changes and rewrite:
         return Kind.INDEX_REWRITE
@@ -147,8 +157,13 @@ def _labels(ledger: list[dict]) -> dict[str, str]:
     return {call_id: f"D{i}" for i, call_id in enumerate(trials, 1)}
 
 
-def _held(trial: dict, commit: dict) -> bool:
-    return commit["post_ms"] is not None and trial["numbers"]["baseline_ms"] / max(commit["post_ms"], 1e-6) >= MIN_SPEEDUP
+def post_speedup(trial: dict, post_ms: float) -> float:
+    """Speedup against the trial's baseline, from the query measured again after the commit."""
+    return trial["numbers"]["baseline_ms"] / max(post_ms, 1e-6)
+
+
+def held(trial: dict, commit: dict) -> bool:
+    return commit["post_ms"] is not None and post_speedup(trial, commit["post_ms"]) >= MIN_SPEEDUP
 
 
 def check(ledger: list[dict]) -> list[str]:
@@ -179,7 +194,7 @@ def check(ledger: list[dict]) -> list[str]:
                 problems.append(f"commit of {label}: the trial recomputes to `{again}`, not `{Verdict.ACCEPT}`")
             if e["statement"] not in t["changes"]:
                 problems.append(f"commit of {label}: `{e['statement']}` is not one of the trial's changes")
-            if t["numbers"] is not None and not _held(t, e):
+            if t["numbers"] is not None and not held(t, e):
                 problems.append(f"commit of {label}: did not hold, "
                                 + ("not verified after the commit" if e["post_ms"] is None
                                    else f"post-commit {ms(e['post_ms'])} ms vs baseline {ms(t['numbers']['baseline_ms'])} ms"))
@@ -226,7 +241,7 @@ def report(ledger: list[dict]) -> str:
         c = commits.get(t["call_id"])
         if c is not None and n is not None:
             post = "not measured" if c["post_ms"] is None else f"{ms(c['post_ms'])} ms"
-            why += f"; committed, post-commit {post}, {'held' if _held(t, c) else 'did not hold'}"
+            why += f"; committed, post-commit {post}, {'held' if held(t, c) else 'did not hold'}"
         rows.setdefault(_category(t, c is not None), []).append(
             f"| {label} | {t['kind'] or '-'} | {change} | {nums} | {fast} | {_short(why, 140)} |")
     out = ["# Decisions"]

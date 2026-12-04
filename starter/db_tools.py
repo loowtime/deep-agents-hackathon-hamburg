@@ -194,8 +194,7 @@ def db_commit_index(statement: str, runtime: ToolRuntime) -> Command | str:
     whether the speedup held. Running it twice is safe.
     """
     canonical = _canonical(statement)
-    trial = next((e for e in reversed(runtime.state.get("decisions", []))
-                  if e["step"] == "trial" and e["verdict"] == Verdict.ACCEPT and canonical in e["changes"]), None)
+    trial = decisions.accepted_trial(runtime.state.get("decisions", []), canonical)
     if trial is None:
         return ("ERROR: no accepted trial for this index. Run db_trial with this exact CREATE INDEX in "
                 "`changes`; only a trial that ends in `accept` can be committed.")
@@ -206,10 +205,10 @@ def db_commit_index(statement: str, runtime: ToolRuntime) -> Command | str:
     if post_ms is None:
         return _record(runtime, event, f"committed: {canonical}\nnot re-measured after the commit")
     base = trial["numbers"]["baseline_ms"]
-    held = base / max(post_ms, 1e-6) >= decisions.MIN_SPEEDUP
+    factor = decisions.post_speedup(trial, post_ms)
     return _record(runtime, event, (
-        f"committed: {canonical}\npost-commit {ms(post_ms)} ms, {base / max(post_ms, 1e-6):.2f}x vs the trial "
-        f"baseline {ms(base)} ms: {'held' if held else 'did not hold'}"))
+        f"committed: {canonical}\npost-commit {ms(post_ms)} ms, {factor:.2f}x vs the trial "
+        f"baseline {ms(base)} ms: {'held' if decisions.held(trial, event) else 'did not hold'}"))
 
 
 @tool
